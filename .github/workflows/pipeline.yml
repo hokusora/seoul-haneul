@@ -1,0 +1,60 @@
+name: Seoul Haneul 6-Hour Weather ETL
+
+on:
+  schedule:
+    # Runs every 6 hours at :15 UTC (00:15, 06:15, 12:15, 18:15 UTC)
+    # Offset by 15 minutes so Open-Meteo has fresh data and GitHub's :00 queue is avoided.
+    - cron: '15 */6 * * *'
+  workflow_dispatch: # Enables one-click manual runs from the GitHub Actions tab
+
+concurrency:
+  group: seoul-haneul-etl
+  cancel-in-progress: false
+
+jobs:
+  etl:
+    name: Extract, Validate, and Load into Cloudflare D1
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install Python dependencies
+        run: pip install --upgrade pip && pip install -r requirements.txt
+
+      - name: Set up Node.js & Wrangler CLI
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Wrangler CLI
+        run: npm install -g wrangler
+
+      - name: 1. Extract Open-Meteo weather & air quality to Bronze Parquet
+        run: python src/extract.py
+
+      - name: 2. Validate Bronze Parquet (Fail-Fast Data Quality Gate)
+        run: python src/validate.py
+
+      - name: 3. Clean with DuckDB and upsert into Cloudflare D1
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: python src/load_d1.py
+
+      - name: 4. Verify live rows in Cloudflare D1
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_HIDE_BANNER: 'true'
+        run: |
+          wrangler d1 execute seoul-haneul --remote --command \
+            "SELECT c.city_name, COUNT(*) AS rows, MAX(w.recorded_at) AS latest_ts FROM hourly_weather w JOIN dim_city c ON w.city = c.city GROUP BY c.city_name ORDER BY c.city_name;"

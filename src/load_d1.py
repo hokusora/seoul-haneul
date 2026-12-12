@@ -28,6 +28,14 @@ SELECT
     carbon_monoxide,
     nitrogen_dioxide,
     uv_index,
+    CASE
+        WHEN pm2_5 IS NULL THEN 'Unknown'
+        WHEN pm2_5 <= 12.0 THEN 'Good'
+        WHEN pm2_5 <= 35.4 THEN 'Moderate'
+        WHEN pm2_5 <= 55.4 THEN 'Unhealthy for Sensitive'
+        WHEN pm2_5 <= 150.4 THEN 'Unhealthy'
+        ELSE 'Very Unhealthy'
+    END AS aqi_category,
     strftime(ingested_at, '%Y-%m-%dT%H:%M:%SZ') AS ingested_at
 FROM read_parquet(?, hive_partitioning = false)
 WHERE city IS NOT NULL
@@ -107,7 +115,7 @@ def write_upsert_sql(rows: list[tuple], output_path: Path) -> None:
 
     columns = (
         "city, recorded_at, temperature_2m, relative_humidity_2m, precipitation, "
-        "pm2_5, pm10, carbon_monoxide, nitrogen_dioxide, uv_index, ingested_at"
+        "pm2_5, pm10, carbon_monoxide, nitrogen_dioxide, uv_index, aqi_category, ingested_at"
     )
 
     with output_path.open("w", encoding="utf-8") as handle:
