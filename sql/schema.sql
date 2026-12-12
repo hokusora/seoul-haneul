@@ -10,13 +10,19 @@ CREATE TABLE IF NOT EXISTS dim_city (
 );
 
 INSERT OR REPLACE INTO dim_city (city, city_name, country, latitude, longitude, local_timezone) VALUES
-    ('tokyo',     'Tokyo',     'Japan',       35.6762, 139.6503, 'Asia/Tokyo'),
-    ('seoul',     'Seoul',     'South Korea', 37.5665, 126.9780, 'Asia/Seoul'),
-    ('busan',     'Busan',     'South Korea', 35.1796, 129.0756, 'Asia/Seoul'),
-    ('taipei',    'Taipei',    'Taiwan',      25.0330, 121.5654, 'Asia/Taipei'),
-    ('hong_kong', 'Hong Kong', 'Hong Kong',   22.3193, 114.1694, 'Asia/Hong_Kong');
+    ('tokyo',     'Tokyo',            'Japan',         35.6762,  139.6503, 'Asia/Tokyo'),
+    ('seoul',     'Seoul',            'South Korea',   37.5665,  126.9780, 'Asia/Seoul'),
+    ('busan',     'Busan',            'South Korea',   35.1796,  129.0756, 'Asia/Seoul'),
+    ('taipei',    'Taipei',           'Taiwan',        25.0330,  121.5654, 'Asia/Taipei'),
+    ('hong_kong', 'Hong Kong',        'Hong Kong',     22.3193,  114.1694, 'Asia/Hong_Kong'),
+    ('sapporo',   'Sapporo',          'Japan',         43.0618,  141.3545, 'Asia/Tokyo'),
+    ('beijing',   'Beijing',          'China',         39.9042,  116.4074, 'Asia/Shanghai'),
+    ('hcmc',      'Ho Chi Minh City', 'Vietnam',       10.8231,  106.6297, 'Asia/Ho_Chi_Minh'),
+    ('singapore', 'Singapore',        'Singapore',      1.3521,  103.8198, 'Asia/Singapore'),
+    ('seattle',   'Seattle',          'United States', 47.6062, -122.3321, 'America/Los_Angeles'),
+    ('auckland',  'Auckland',         'New Zealand',  -36.8485,  174.7633, 'Pacific/Auckland');
 
--- 2) Fact table: 6-hour weather & air quality observations
+-- 2) Fact table: weather & air quality observations (6h UTC or daily 08:00 local)
 -- Composite primary key (city, recorded_at) guarantees idempotent upserts.
 CREATE TABLE IF NOT EXISTS hourly_weather (
     city TEXT NOT NULL,

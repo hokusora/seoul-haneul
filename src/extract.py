@@ -2,11 +2,17 @@
 
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import requests
+
+try:
+    from cities import CITIES, DAILY_TARGET_LOCAL_HOUR
+except ImportError:
+    from src.cities import CITIES, DAILY_TARGET_LOCAL_HOUR
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BRONZE_DIR = PROJECT_ROOT / "data" / "bronze"
@@ -24,17 +30,8 @@ AIR_QUALITY_VARS = [
 ]
 NUMERIC_COLUMNS = WEATHER_VARS + AIR_QUALITY_VARS
 
-CITIES = {
-    "tokyo": {"latitude": 35.6762, "longitude": 139.6503},
-    "seoul": {"latitude": 37.5665, "longitude": 126.9780},
-    "busan": {"latitude": 35.1796, "longitude": 129.0756},
-    "taipei": {"latitude": 25.0330, "longitude": 121.5654},
-    "hong_kong": {"latitude": 22.3193, "longitude": 114.1694},
-}
-
 PAST_DAYS = 7
 FORECAST_DAYS = 5
-SAMPLE_INTERVAL_HOURS = 6
 REQUEST_TIMEOUT_SECONDS = 30
 
 BRONZE_SCHEMA = pa.schema(
@@ -74,14 +71,21 @@ def fetch_hourly_data(url: str, latitude: float, longitude: float, variables: li
     return df
 
 
-def extract_city(city: str, latitude: float, longitude: float, ingested_at: datetime) -> tuple[int, int]:
+def extract_city(city: str, city_cfg: dict, ingested_at: datetime) -> tuple[int, int]:
     """Fetch, merge, and save partitioned Bronze Parquet files for one city."""
+    latitude = city_cfg["latitude"]
+    longitude = city_cfg["longitude"]
     weather_df = fetch_hourly_data(FORECAST_URL, latitude, longitude, WEATHER_VARS)
     air_df = fetch_hourly_data(AIR_QUALITY_URL, latitude, longitude, AIR_QUALITY_VARS)
 
     merged = pd.merge(weather_df, air_df, on="recorded_at", how="outer")
-    # Keep 6-hour snapshots (00:00, 06:00, 12:00, 18:00 UTC) to prevent DB bloat
-    merged = merged[merged["recorded_at"].dt.hour % SAMPLE_INTERVAL_HOURS == 0]
+    if city_cfg["schedule"] == "6h_utc":
+        # Keep 6-hour UTC snapshots (00:00, 06:00, 12:00, 18:00 UTC)
+        merged = merged[merged["recorded_at"].dt.hour % 6 == 0]
+    else:
+        # Keep daily 08:00 local-time snapshot (handles DST automatically via ZoneInfo)
+        local_dt = merged["recorded_at"].dt.tz_convert(ZoneInfo(city_cfg["local_timezone"]))
+        merged = merged[local_dt.dt.hour == DAILY_TARGET_LOCAL_HOUR]
     merged = merged.sort_values("recorded_at").reset_index(drop=True)
 
     merged["city"] = city
@@ -114,16 +118,16 @@ def main() -> None:
     total_files = 0
 
     print(f"Starting Open-Meteo extraction at {ingested_at.isoformat()}")
-    for city, coords in CITIES.items():
+    for city, city_cfg in CITIES.items():
         rows, files = extract_city(
             city=city,
-            latitude=coords["latitude"],
-            longitude=coords["longitude"],
+            city_cfg=city_cfg,
             ingested_at=ingested_at,
         )
         total_rows += rows
         total_files += files
-        print(f"  - {city:10s}: {rows:4d} 6-hour rows -> {files:2d} daily Parquet partitions")
+        mode_label = "6h UTC" if city_cfg["schedule"] == "6h_utc" else "8am local"
+        print(f"  - {city:10s} ({mode_label:9s}): {rows:4d} rows -> {files:2d} daily Parquet partitions")
 
     print(f"Done! Wrote {total_rows} total rows across {total_files} files in {BRONZE_DIR}")
 

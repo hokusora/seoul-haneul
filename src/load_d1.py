@@ -1,12 +1,18 @@
 """Clean Bronze Parquet files with DuckDB and upsert them into Cloudflare D1."""
 
 import argparse
+from datetime import datetime, timezone
 import os
 import shutil
 import subprocess
 from pathlib import Path
 
 import duckdb
+
+try:
+    from cities import is_scheduled_timestamp
+except ImportError:
+    from src.cities import is_scheduled_timestamp
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BRONZE_GLOB = PROJECT_ROOT / "data" / "bronze" / "city=*" / "date=*" / "raw.parquet"
@@ -19,7 +25,7 @@ BATCH_SIZE = 100
 CLEAN_QUERY = """
 SELECT
     city,
-    strftime(recorded_at, '%Y-%m-%dT%H:%M:%SZ') AS recorded_at,
+    strftime(recorded_at AT TIME ZONE 'UTC', '%Y-%m-%dT%H:%M:%SZ') AS recorded_at,
     temperature_2m,
     relative_humidity_2m,
     precipitation,
@@ -36,11 +42,10 @@ SELECT
         WHEN pm2_5 <= 150.4 THEN 'Unhealthy'
         ELSE 'Very Unhealthy'
     END AS aqi_category,
-    strftime(ingested_at, '%Y-%m-%dT%H:%M:%SZ') AS ingested_at
+    strftime(ingested_at AT TIME ZONE 'UTC', '%Y-%m-%dT%H:%M:%SZ') AS ingested_at
 FROM read_parquet(?, hive_partitioning = false)
 WHERE city IS NOT NULL
   AND recorded_at IS NOT NULL
-  AND EXTRACT(HOUR FROM recorded_at) % 6 = 0
 QUALIFY ROW_NUMBER() OVER (
     PARTITION BY city, recorded_at
     ORDER BY ingested_at DESC
@@ -104,7 +109,16 @@ def query_clean_rows() -> tuple[int, list[tuple]]:
             "SELECT COUNT(*) FROM read_parquet(?, hive_partitioning = false)",
             [glob_str],
         ).fetchone()[0]
-        clean_rows = con.execute(CLEAN_QUERY, [glob_str]).fetchall()
+        deduped_rows = con.execute(CLEAN_QUERY, [glob_str]).fetchall()
+
+    clean_rows = [
+        row
+        for row in deduped_rows
+        if is_scheduled_timestamp(
+            row[0],
+            datetime.strptime(row[1], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc),
+        )
+    ]
 
     return raw_count, clean_rows
 

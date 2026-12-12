@@ -2,32 +2,49 @@
 -- Run any query with:
 --   npx wrangler d1 execute seoul-haneul --remote --command "<SQL>"
 
--- 1) Latest weather & air quality snapshot per city (Star Schema join)
+-- 1) Latest weather & air quality snapshot per city (works across both 6h UTC and daily 8am local cities)
+WITH ranked AS (
+    SELECT
+        c.city_name,
+        c.country,
+        c.local_timezone,
+        w.recorded_at,
+        w.temperature_2m AS temp_c,
+        w.relative_humidity_2m AS humidity_pct,
+        w.pm2_5,
+        w.aqi_category,
+        w.uv_index,
+        ROW_NUMBER() OVER (PARTITION BY w.city ORDER BY w.recorded_at DESC) AS rn
+    FROM hourly_weather w
+    JOIN dim_city c ON w.city = c.city
+    WHERE w.pm2_5 IS NOT NULL
+)
 SELECT
-    c.city_name,
-    c.country,
-    w.recorded_at,
-    w.temperature_2m AS temp_c,
-    w.relative_humidity_2m AS humidity_pct,
-    w.pm2_5,
-    w.aqi_category,
-    w.uv_index
-FROM hourly_weather w
-JOIN dim_city c ON w.city = c.city
-WHERE w.recorded_at = (SELECT MAX(recorded_at) FROM hourly_weather WHERE pm2_5 IS NOT NULL)
-ORDER BY w.pm2_5 DESC;
+    city_name,
+    country,
+    local_timezone,
+    recorded_at,
+    temp_c,
+    humidity_pct,
+    pm2_5,
+    aqi_category,
+    uv_index
+FROM ranked
+WHERE rn = 1
+ORDER BY pm2_5 DESC;
 
--- 2) Daily city summary from the Gold view (most recent 10 city-days)
+-- 2) Daily city summary from the Gold view (snapshots: 4 = 6h UTC group, 1 = daily 8am local group)
 SELECT
     obs_date_utc,
     city_name,
+    snapshots,
     avg_temp_c,
     total_precip_mm,
     avg_pm2_5,
     max_uv_index
 FROM gold_daily_city_summary
 ORDER BY obs_date_utc DESC, avg_pm2_5 DESC
-LIMIT 10;
+LIMIT 15;
 
 -- 3) Air quality category distribution by city (how often is air Good vs Unhealthy?)
 SELECT
