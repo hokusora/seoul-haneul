@@ -1,13 +1,19 @@
 """Day 3 Fail-Fast Data Quality Gate: validate Bronze Parquet files before loading to D1."""
 
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import duckdb
 
+try:
+    from cities import CITIES, is_scheduled_timestamp
+except ImportError:
+    from src.cities import CITIES, is_scheduled_timestamp
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BRONZE_GLOB = PROJECT_ROOT / "data" / "bronze" / "city=*" / "date=*" / "raw.parquet"
-EXPECTED_CITIES = {"tokyo", "seoul", "busan", "taipei", "hong_kong"}
+EXPECTED_CITIES = set(CITIES.keys())
 
 
 def run_checks() -> list[tuple[str, bool, str]]:
@@ -38,7 +44,7 @@ def run_checks() -> list[tuple[str, bool, str]]:
         missing_cities = sorted(EXPECTED_CITIES - found_cities)
         results.append(
             (
-                "All 5 cities present",
+                f"All {len(EXPECTED_CITIES)} cities present",
                 len(missing_cities) == 0,
                 "all present" if not missing_cities else f"missing: {', '.join(missing_cities)}",
             )
@@ -69,16 +75,21 @@ def run_checks() -> list[tuple[str, bool, str]]:
         ).fetchone()[0]
         results.append(("No duplicate (city, recorded_at)", duplicate_keys == 0, f"{duplicate_keys} duplicate keys"))
 
-        # 5. Strictly 6-hour sampling grain (00:00, 06:00, 12:00, 18:00 UTC)
-        off_schedule = con.execute(
+        # 5. Per-city sampling schedule (6h UTC for core 5 cities, 08:00 local for daily 6 cities)
+        ts_rows = con.execute(
             """
-            SELECT COUNT(*)
+            SELECT city, EPOCH(recorded_at)
             FROM read_parquet(?, hive_partitioning = false)
-            WHERE EXTRACT(HOUR FROM recorded_at) % 6 != 0
+            WHERE city IS NOT NULL AND recorded_at IS NOT NULL
             """,
             [glob_str],
-        ).fetchone()[0]
-        results.append(("6-hour UTC interval grain", off_schedule == 0, f"{off_schedule} off-interval rows"))
+        ).fetchall()
+        off_schedule = sum(
+            1
+            for city, epoch_sec in ts_rows
+            if not is_scheduled_timestamp(city, datetime.fromtimestamp(epoch_sec, tz=timezone.utc))
+        )
+        results.append(("Per-city schedule grain", off_schedule == 0, f"{off_schedule} off-schedule rows"))
 
         # 6. Physical sensor/model bounds (NULLs allowed for far-forecast gaps, impossible values fail)
         out_of_range = con.execute(
