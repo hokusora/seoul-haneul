@@ -1,0 +1,12 @@
+# Raw & partitioned Parquet data (kept local, never committed to Git)
+data/
+
+# Python cache files
+__pycache__/
+*.py[cod]
+
+# Cloudflare Wrangler local state & temporary files
+.wrangler/
+
+# Environment secrets
+.env
