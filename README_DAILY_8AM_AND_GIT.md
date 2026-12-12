@@ -142,3 +142,37 @@ cd ~/seoul-haneul
 npx wrangler d1 execute seoul-haneul --remote --command \
   "SELECT c.city_name, c.local_timezone, COUNT(*) AS rows, MAX(w.recorded_at) AS latest_utc FROM hourly_weather w JOIN dim_city c ON w.city = c.city GROUP BY c.city_name, c.local_timezone ORDER BY rows DESC, c.city_name;"
 ```
+
+---
+
+## 5. Tính năng Historical Backfill (Kéo dữ liệu các ngày lịch sử cụ thể)
+
+### Việc đã làm
+Đã nâng cấp [src/extract.py](./src/extract.py) hỗ trợ tùy chọn `--dates YYYY-MM-DD ...` và chạy kéo hoàn chỉnh **8 mốc ngày lịch sử** cho đủ **11 thành phố** (5 thành phố nhóm 6h UTC × 4 mốc/ngày + 6 thành phố nhóm 8am local × 1 mốc/ngày):
+
+- **8 ngày đã kéo:** `2022-08-01`, `2024-04-21`, `2025-04-21`, `2026-02-14`, `2026-04-21`, `2026-06-06`, `2026-08-15`, `2026-10-10`.
+- **Kết quả thực tế:**
+  - `extract.py --dates ...` kéo **208 dòng lịch sử** (`88` file Parquet mới), cộng với **312 dòng hiện tại** = **520 dòng tổng cộng** (`220` file Parquet).
+  - `validate.py` đạt **6/6 PASS** (`0` dòng trùng, `0` dòng sai lịch).
+  - `load_d1.py` nạp sạch **520 dòng** lên Cloudflare D1 `seoul-haneul` (`80` dòng/thành phố nhóm 6h; `20` dòng/thành phố nhóm 8am; dung lượng toàn DB chỉ **0.13 MB**).
+
+### Nguyên lý tư duy Data Engineering đằng sau
+
+1. **Dùng Archive API thay vì Forecast API:**
+   Endpoint dự báo (`api.open-meteo.com/v1/forecast`) chỉ giữ dữ liệu quá khứ khoảng ~3 tháng gần nhất. Để lấy lại dữ liệu các năm 2022–2026, `extract.py` tự động chuyển sang **`archive-api.open-meteo.com/v1/archive`** (kho lưu trữ thời tiết lịch sử) khi có cờ `--dates`.
+2. **Tại sao phải kéo dư `±1 ngày UTC` (`target_date - 1` đến `target_date + 1`) rồi mới lọc?**
+   Vì mốc `08:00` sáng giờ địa phương ở phía Đông (như **Sapporo** `23:00Z` hay **Auckland** `19:00Z`/`20:00Z`) nằm ở **ngày hôm trước theo giờ UTC**! Kéo dư ±1 ngày bảo đảm mọi thành phố đều lấy đúng ngày dương lịch địa phương của mình (kể cả tự động đổi `15:00Z` ↔ `16:00Z` ở Seattle và `19:00Z` ↔ `20:00Z` ở Auckland theo DST).
+3. **Tái sử dụng 1 pipeline duy nhất (Zero Bloat & Idempotency):**
+   - Không viết script rời rạc: chế độ `--dates` dùng chung hàm lọc lịch (`filter_city_schedule`), dùng chung chốt kiểm tra `validate.py` và dùng chung `load_d1.py` (`INSERT OR REPLACE` theo khóa chính `(city, recorded_at)`).
+   - GitHub Actions mỗi 6 tiếng vẫn chạy `python src/extract.py` **không có `--dates`**, nên robot tự động vẫn chỉ kéo cửa sổ gần đây cực nhẹ như cũ.
+4. **Dữ liệu thật có thể thiếu cảm biến ở quá khứ xa (`2022-08-01`):**
+   Open-Meteo Archive có đủ nhiệt độ/độ ẩm/mưa cho `2022-08-01`, nhưng nguồn Air Quality (`pm2_5`...) bắt đầu phủ dữ liệu sau mốc này nên `2022-08-01` có `pm2_5 = NULL` và `aqi_category = 'Unknown'`. Vì pipeline đã thiết kế cho phép `NULL` hợp lệ ở các chỉ số cảm biến thiếu, `validate.py` vẫn cho qua an toàn thay vì làm sập cả lô dữ liệu.
+
+### Cách tự kéo thêm ngày lịch sử khác bất cứ lúc nào
+```bash
+cd ~/seoul-haneul
+source ~/ml-env/bin/activate
+python src/extract.py --dates 2023-12-25 2024-01-01
+python src/validate.py
+python src/load_d1.py
+```

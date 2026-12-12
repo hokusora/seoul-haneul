@@ -1,7 +1,9 @@
 """Extract real hourly weather and air quality data from Open-Meteo into Bronze Parquet files."""
 
-from datetime import datetime, timezone
+import argparse
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+import time
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -18,6 +20,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BRONZE_DIR = PROJECT_ROOT / "data" / "bronze"
 
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 AIR_QUALITY_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 
 WEATHER_VARS = ["temperature_2m", "relative_humidity_2m", "precipitation"]
@@ -51,41 +54,90 @@ BRONZE_SCHEMA = pa.schema(
 )
 
 
-def fetch_hourly_data(url: str, latitude: float, longitude: float, variables: list[str]) -> pd.DataFrame:
-    """Call an Open-Meteo hourly endpoint and return a DataFrame indexed by UTC timestamp."""
-    params = {
+def fetch_hourly_data(
+    url: str,
+    latitude: float,
+    longitude: float,
+    variables: list[str],
+    start_date: date | None = None,
+    end_date: date | None = None,
+) -> pd.DataFrame:
+    """Call an Open-Meteo hourly endpoint and return a DataFrame with UTC timestamps."""
+    params: dict[str, object] = {
         "latitude": latitude,
         "longitude": longitude,
         "hourly": ",".join(variables),
-        "past_days": PAST_DAYS,
-        "forecast_days": FORECAST_DAYS,
         "timezone": "UTC",
     }
-    response = requests.get(url, params=params, timeout=REQUEST_TIMEOUT_SECONDS)
-    response.raise_for_status()
-    payload = response.json()
+    if start_date is not None and end_date is not None:
+        params["start_date"] = start_date.isoformat()
+        params["end_date"] = end_date.isoformat()
+    else:
+        params["past_days"] = PAST_DAYS
+        params["forecast_days"] = FORECAST_DAYS
 
+    for attempt in range(3):
+        response = requests.get(url, params=params, timeout=REQUEST_TIMEOUT_SECONDS)
+        if response.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+            time.sleep(1.5 * (attempt + 1))
+            continue
+        response.raise_for_status()
+        break
+
+    payload = response.json()
     df = pd.DataFrame(payload["hourly"])
     df = df.rename(columns={"time": "recorded_at"})
     df["recorded_at"] = pd.to_datetime(df["recorded_at"], utc=True)
     return df
 
 
-def extract_city(city: str, city_cfg: dict, ingested_at: datetime) -> tuple[int, int]:
+def filter_city_schedule(
+    merged: pd.DataFrame,
+    city_cfg: dict,
+    target_dates: list[date] | None = None,
+) -> pd.DataFrame:
+    """Keep only rows matching the city's schedule (6h UTC or daily 08:00 local) and optional target dates."""
+    target_set = set(target_dates) if target_dates else None
+
+    if city_cfg["schedule"] == "6h_utc":
+        mask = merged["recorded_at"].dt.hour % 6 == 0
+        if target_set is not None:
+            mask &= merged["recorded_at"].dt.date.isin(target_set)
+        return merged[mask]
+
+    local_dt = merged["recorded_at"].dt.tz_convert(ZoneInfo(city_cfg["local_timezone"]))
+    mask = local_dt.dt.hour == DAILY_TARGET_LOCAL_HOUR
+    if target_set is not None:
+        mask &= local_dt.dt.date.isin(target_set)
+    return merged[mask]
+
+
+def extract_city(
+    city: str,
+    city_cfg: dict,
+    ingested_at: datetime,
+    target_dates: list[date] | None = None,
+) -> tuple[int, int]:
     """Fetch, merge, and save partitioned Bronze Parquet files for one city."""
     latitude = city_cfg["latitude"]
     longitude = city_cfg["longitude"]
-    weather_df = fetch_hourly_data(FORECAST_URL, latitude, longitude, WEATHER_VARS)
-    air_df = fetch_hourly_data(AIR_QUALITY_URL, latitude, longitude, AIR_QUALITY_VARS)
 
-    merged = pd.merge(weather_df, air_df, on="recorded_at", how="outer")
-    if city_cfg["schedule"] == "6h_utc":
-        # Keep 6-hour UTC snapshots (00:00, 06:00, 12:00, 18:00 UTC)
-        merged = merged[merged["recorded_at"].dt.hour % 6 == 0]
+    if target_dates:
+        frames = []
+        for target_date in sorted(set(target_dates)):
+            # Pad +-1 UTC day so 08:00 local time on target_date is covered across all timezones
+            start_d = target_date - timedelta(days=1)
+            end_d = target_date + timedelta(days=1)
+            weather_df = fetch_hourly_data(ARCHIVE_URL, latitude, longitude, WEATHER_VARS, start_d, end_d)
+            air_df = fetch_hourly_data(AIR_QUALITY_URL, latitude, longitude, AIR_QUALITY_VARS, start_d, end_d)
+            frames.append(pd.merge(weather_df, air_df, on="recorded_at", how="outer"))
+        merged = pd.concat(frames, ignore_index=True).drop_duplicates(subset=["recorded_at"])
     else:
-        # Keep daily 08:00 local-time snapshot (handles DST automatically via ZoneInfo)
-        local_dt = merged["recorded_at"].dt.tz_convert(ZoneInfo(city_cfg["local_timezone"]))
-        merged = merged[local_dt.dt.hour == DAILY_TARGET_LOCAL_HOUR]
+        weather_df = fetch_hourly_data(FORECAST_URL, latitude, longitude, WEATHER_VARS)
+        air_df = fetch_hourly_data(AIR_QUALITY_URL, latitude, longitude, AIR_QUALITY_VARS)
+        merged = pd.merge(weather_df, air_df, on="recorded_at", how="outer")
+
+    merged = filter_city_schedule(merged, city_cfg, target_dates=target_dates)
     merged = merged.sort_values("recorded_at").reset_index(drop=True)
 
     merged["city"] = city
@@ -113,16 +165,30 @@ def extract_city(city: str, city_cfg: dict, ingested_at: datetime) -> tuple[int,
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Extract Open-Meteo weather & air quality data into Bronze Parquet files."
+    )
+    parser.add_argument(
+        "--dates",
+        nargs="+",
+        metavar="YYYY-MM-DD",
+        help="Optional historical target dates (backfills from Open-Meteo Archive + Air Quality APIs).",
+    )
+    args = parser.parse_args()
+    target_dates = [date.fromisoformat(d) for d in args.dates] if args.dates else None
+
     ingested_at = datetime.now(timezone.utc)
     total_rows = 0
     total_files = 0
 
-    print(f"Starting Open-Meteo extraction at {ingested_at.isoformat()}")
+    mode_desc = f"historical backfill ({len(target_dates)} dates)" if target_dates else "daily forecast/recent window"
+    print(f"Starting Open-Meteo extraction [{mode_desc}] at {ingested_at.isoformat()}")
     for city, city_cfg in CITIES.items():
         rows, files = extract_city(
             city=city,
             city_cfg=city_cfg,
             ingested_at=ingested_at,
+            target_dates=target_dates,
         )
         total_rows += rows
         total_files += files
