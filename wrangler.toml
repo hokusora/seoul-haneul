@@ -1,0 +1,7 @@
+name = "seoul-haneul"
+compatibility_date = "2026-12-12"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "seoul-haneul"
+database_id = "4d744090-3acb-47d3-a12c-ac283ed4b469"
